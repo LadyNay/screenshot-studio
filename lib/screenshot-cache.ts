@@ -3,17 +3,24 @@ import { S3Client, PutObjectCommand, DeleteObjectsCommand, GetObjectCommand } fr
 import { prisma } from './db'
 import { getR2PublicUrl } from './r2'
 
-// Initialize R2 client (S3-compatible)
+// S3-compatible client. Set S3_ENDPOINT (e.g. Garage, AWS S3, MinIO) to use any
+// S3 provider; otherwise falls back to Cloudflare R2 via the R2_* variables.
+const S3_ENDPOINT = process.env.S3_ENDPOINT || ''
 const r2Client = new S3Client({
-  region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  region: process.env.S3_REGION || 'auto',
+  endpoint: S3_ENDPOINT || `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  // Self-hosted S3 (Garage, MinIO) needs path-style URLs
+  forcePathStyle: !!S3_ENDPOINT,
+  // Newer SDK checksums are not supported by all S3-compatible servers
+  requestChecksumCalculation: 'WHEN_REQUIRED',
+  responseChecksumValidation: 'WHEN_REQUIRED',
   credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID || '',
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY || '',
+    accessKeyId: process.env.S3_ACCESS_KEY_ID || process.env.R2_ACCESS_KEY_ID || '',
+    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY || process.env.R2_SECRET_ACCESS_KEY || '',
   },
 })
 
-const R2_BUCKET = process.env.R2_BUCKET_NAME || 'stage-assets'
+const R2_BUCKET = process.env.S3_BUCKET || process.env.R2_BUCKET_NAME || 'stage-assets'
 
 export function normalizeUrl(urlString: string): string {
   try {
@@ -128,19 +135,27 @@ export async function getCachedScreenshot(
     }
 
     try {
-      const response = await fetch(cached.cloudinaryUrl)
-      if (!response.ok) {
+      // Read through the S3 API: the stored URL is a relative /r2-assets/ path,
+      // which the server cannot fetch directly.
+      const key = await prisma.screenshotCache.findUnique({
+        where: { urlHash: hash },
+        select: { cloudinaryPublicId: true },
+      })
+      const object = await r2Client.send(new GetObjectCommand({
+        Bucket: R2_BUCKET,
+        Key: key?.cloudinaryPublicId,
+      }))
+      if (!object.Body) {
         await prisma.screenshotCache.delete({
           where: { urlHash: hash },
         })
         return null
       }
 
-      const arrayBuffer = await response.arrayBuffer()
-      const buffer = Buffer.from(arrayBuffer)
+      const buffer = Buffer.from(await object.Body.transformToByteArray())
       return buffer.toString('base64')
     } catch (fetchError) {
-      console.error('Error fetching screenshot from R2:', fetchError)
+      console.error('Error fetching screenshot from S3:', fetchError)
       await prisma.screenshotCache.delete({
         where: { urlHash: hash },
       }).catch(() => {
